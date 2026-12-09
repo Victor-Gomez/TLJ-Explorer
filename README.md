@@ -14,7 +14,7 @@ trees, and static composites of individual rooms.
 
 ## Download
 
-Pre-built, self-contained standalone binaries for **Windows (x64)** and **Linux (x64)** are available on the **[Releases](https://github.com/Victor-Gomez/TLJ-Explorer/releases/latest)** page. No .NET runtime installation is required.
+Pre-built binaries for **Windows (x64)** and **Linux (x64)** are available on the **[Releases](https://github.com/Victor-Gomez/TLJ-Explorer/releases/latest)** page. They are framework-dependent and require the **[.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)** on Windows (or **[.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)** on Linux).
 
 1. Download and extract the archive for your operating system (`TLJExplorer-v*-win-x64.zip` or `TLJExplorer-v*-linux-x64.tar.gz`).
 2. Launch `TLJExplorer.exe` (Windows) or `./TLJExplorer` (Linux).

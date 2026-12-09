@@ -33,14 +33,22 @@
     <!-- Bumped per release. The release workflow overrides both with -p:Version=/-p:InformationalVersion=
          derived from the pushed tag, so a published build reports the tag it was built from; a local
          build reports whatever is checked in here. Help > About and the update check both read these. -->
-    <Version>1.2.8</Version>
-    <InformationalVersion>1.2.8</InformationalVersion>
+    <Version>1.2.9</Version>
+    <InformationalVersion>1.2.9</InformationalVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ApplicationIcon Condition="$([MSBuild]::IsOSPlatform('Windows'))">Assets\TLJExplorer.ico</ApplicationIcon>
     <ApplicationManifest Condition="$([MSBuild]::IsOSPlatform('Windows'))">app.manifest</ApplicationManifest>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SatelliteResourceLanguages>en-US</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
   </PropertyGroup>
 
   <!-- VideoLAN.LibVLC.Windows defaults to copying x86, x64, and arm64 when Platform is AnyCPU.

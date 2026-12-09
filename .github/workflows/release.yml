@@ -45,7 +45,8 @@ jobs:
         shell: pwsh
         run: |
           dotnet publish src/TLJExplorer/TLJExplorer.csproj `
-            -c Release -r ${{ matrix.rid }} --self-contained true `
+            -c Release -r ${{ matrix.rid }} --self-contained false `
+            -p:PublishSingleFile=true `
             -p:DebugType=none -p:DebugSymbols=false `
             -p:Version=${{ steps.tag.outputs.version }} `
             -p:InformationalVersion=${{ steps.tag.outputs.version }}+${{ github.sha }} `
@@ -105,3 +106,5 @@ jobs:
           tag_name: ${{ steps.tag.outputs.tag }}
           files: dist/*
           generate_release_notes: true
+          body: |
+            > **Requirements:** Framework-dependent build — requires [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (Windows) or [.NET 10 Runtime](https://dotnet.microsoft.com/download/dotnet/10.0) (Linux).
