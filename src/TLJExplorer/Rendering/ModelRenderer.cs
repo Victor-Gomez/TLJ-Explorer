@@ -30,14 +30,20 @@ public readonly record struct OrbitCamera(Vector3D<float> Target, float Yaw, flo
 /// </summary>
 public sealed class ModelRenderer : IDisposable
 {
+    private const int MaxBones = 128;
+
     private const string VertexShaderSource = """
         #version 330 core
-        layout(location = 0) in vec3 aPosition;
-        layout(location = 1) in vec3 aNormal;
-        layout(location = 2) in vec2 aTexCoord;
+        layout(location = 0) in vec3 aPos1;
+        layout(location = 1) in vec3 aPos2;
+        layout(location = 2) in vec3 aNormal;
+        layout(location = 3) in vec2 aTexCoord;
+        layout(location = 4) in vec2 aBones;
+        layout(location = 5) in float aBoneWeight;
 
         uniform mat4 uView;
         uniform mat4 uProjection;
+        uniform mat4 uBones[128];
 
         out vec3 vNormal;
         out vec2 vTexCoord;
@@ -45,11 +51,28 @@ public sealed class ModelRenderer : IDisposable
 
         void main()
         {
-            // Skinning is done on the CPU (see ApplyPose/BuildVertexData); aPosition is already world-space.
-            vWorldPos = aPosition;
-            vNormal = aNormal;
+            int b1 = clamp(int(aBones.x + 0.5), 0, 127);
+            int b2 = clamp(int(aBones.y + 0.5), 0, 127);
+            float w = aBoneWeight;
+
+            mat4 m1 = uBones[b1];
+            mat4 m2 = uBones[b2];
+
+            vec3 worldPos1 = (m1 * vec4(aPos1, 1.0)).xyz;
+            vec3 worldPos2 = (m2 * vec4(aPos2, 1.0)).xyz;
+            vec3 pos = worldPos1 * w + worldPos2 * (1.0 - w);
+
+            vec3 worldNorm1 = mat3(m1) * aNormal;
+            vec3 worldNorm2 = mat3(m2) * aNormal;
+            vec3 norm = worldNorm1 * w + worldNorm2 * (1.0 - w);
+            float nLenSq = dot(norm, norm);
+            if (nLenSq > 1e-12)
+                norm = norm * inversesqrt(nLenSq);
+
+            vWorldPos = pos;
+            vNormal = norm;
             vTexCoord = aTexCoord;
-            gl_Position = uProjection * uView * vec4(aPosition, 1.0);
+            gl_Position = uProjection * uView * vec4(pos, 1.0);
         }
         """;
 
@@ -90,7 +113,9 @@ public sealed class ModelRenderer : IDisposable
     private readonly GL _gl;
 
     private uint _program;
-    private int _uView, _uProjection, _uTexture, _uLightDir, _uEyePos;
+    private int _uView, _uProjection, _uTexture, _uLightDir, _uEyePos, _uBones;
+    private readonly float[] _boneUniformBuffer = new float[MaxBones * 16];
+    private byte[] _readbackBuffer = [];
 
     private readonly List<MaterialBatch> _batches = [];
     private readonly Dictionary<int, uint> _materialTextures = [];
@@ -130,6 +155,7 @@ public sealed class ModelRenderer : IDisposable
         _uTexture = _gl.GetUniformLocation(_program, "uTexture");
         _uLightDir = _gl.GetUniformLocation(_program, "uLightDir");
         _uEyePos = _gl.GetUniformLocation(_program, "uEyePos");
+        _uBones = _gl.GetUniformLocation(_program, "uBones");
     }
 
     private void MakeCurrent() => _hiddenWindow.GLContext?.MakeCurrent();
@@ -138,8 +164,8 @@ public sealed class ModelRenderer : IDisposable
     // Model loading
     // -----------------------------------------------------------------------------------------------
 
-    /// <summary>Floats per interleaved vertex: position(3) + normal(3) + texcoord(2).</summary>
-    private const int FloatsPerVertex = 8;
+    /// <summary>Floats per static vertex: pos1(3) + pos2(3) + normal(3) + texcoord(2) + boneIndices(2) + boneWeight(1).</summary>
+    private const int FloatsPerVertex = 14;
 
     /// <summary>
     /// Uploads <paramref name="model"/>'s first mesh group as one VAO/VBO/EBO per <see cref="CirFace"/> and
@@ -177,10 +203,9 @@ public sealed class ModelRenderer : IDisposable
     }
 
     /// <summary>
-    /// Re-skins every loaded batch against <paramref name="boneWorldMatrices"/> and re-uploads the vertex
-    /// buffers in place via <c>glBufferSubData</c>, cheap enough to call once per animation frame.
-    /// Set <paramref name="updateBounds"/> only when the caller wants to reframe the camera afterwards;
-    /// leaving it false during playback avoids camera jitter as the animation moves the mesh.
+    /// Uploads <paramref name="boneWorldMatrices"/> to the <c>uBones</c> shader uniform array in O(bones)
+    /// without touching any VBO. Set <paramref name="updateBounds"/> only when the caller wants to reframe
+    /// the camera afterwards; leaving it false during playback avoids CPU vertex work and camera jitter.
     /// </summary>
     public unsafe void ApplyPose(System.Numerics.Matrix4x4[] boneWorldMatrices, bool updateBounds = false)
     {
@@ -199,21 +224,37 @@ public sealed class ModelRenderer : IDisposable
 
         MakeCurrent();
 
+        int count = Math.Min(boneWorldMatrices.Length, MaxBones);
+        for (int b = 0; b < MaxBones; b++)
+        {
+            System.Numerics.Matrix4x4 m = b < count
+                ? SanitizeBoneMatrix(boneWorldMatrices[b])
+                : System.Numerics.Matrix4x4.Identity;
+
+            int o = b * 16;
+            _boneUniformBuffer[o + 0] = m.M11; _boneUniformBuffer[o + 1] = m.M12; _boneUniformBuffer[o + 2] = m.M13; _boneUniformBuffer[o + 3] = m.M14;
+            _boneUniformBuffer[o + 4] = m.M21; _boneUniformBuffer[o + 5] = m.M22; _boneUniformBuffer[o + 6] = m.M23; _boneUniformBuffer[o + 7] = m.M24;
+            _boneUniformBuffer[o + 8] = m.M31; _boneUniformBuffer[o + 9] = m.M32; _boneUniformBuffer[o + 10] = m.M33; _boneUniformBuffer[o + 11] = m.M34;
+            _boneUniformBuffer[o + 12] = m.M41; _boneUniformBuffer[o + 13] = m.M42; _boneUniformBuffer[o + 14] = m.M43; _boneUniformBuffer[o + 15] = m.M44;
+        }
+
+        _gl.UseProgram(_program);
+        fixed (float* pBones = _boneUniformBuffer)
+        {
+            _gl.UniformMatrix4(_uBones, MaxBones, false, pBones);
+        }
+
+        if (!updateBounds)
+            return;
+
         var min = new Vector3D<float>(float.MaxValue);
         var max = new Vector3D<float>(float.MinValue);
         bool any = false;
 
         foreach (MaterialBatch batch in _batches)
         {
-            float[] vertexData = BuildVertexData(batch.Vertices, boneWorldMatrices, ref min, ref max, ref any);
-            _gl.BindBuffer(BufferTargetARB.ArrayBuffer, batch.Vbo);
-            _gl.BufferSubData<float>(BufferTargetARB.ArrayBuffer, IntPtr.Zero, new ReadOnlySpan<float>(vertexData));
+            ComputeBatchBounds(batch.Vertices, boneWorldMatrices, ref min, ref max, ref any);
         }
-
-        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
-
-        if (!updateBounds)
-            return;
 
         if (any)
         {
@@ -228,65 +269,78 @@ public sealed class ModelRenderer : IDisposable
         }
     }
 
-    /// <summary>Skins each vertex's two bone-local positions by their bone matrices and blends by
-    /// <see cref="CirVertex.BoneWeight"/>. Normals use the rotation-only transform (TransformNormal).</summary>
-    private static float[] BuildVertexData(
+    private static System.Numerics.Matrix4x4 SanitizeBoneMatrix(System.Numerics.Matrix4x4 m)
+    {
+        const float MaxTranslation = 100_000f;
+        bool finite =
+            float.IsFinite(m.M11) && float.IsFinite(m.M12) && float.IsFinite(m.M13) && float.IsFinite(m.M14) &&
+            float.IsFinite(m.M21) && float.IsFinite(m.M22) && float.IsFinite(m.M23) && float.IsFinite(m.M24) &&
+            float.IsFinite(m.M31) && float.IsFinite(m.M32) && float.IsFinite(m.M33) && float.IsFinite(m.M34) &&
+            float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43) && float.IsFinite(m.M44);
+
+        if (!finite ||
+            MathF.Abs(m.M41) > MaxTranslation ||
+            MathF.Abs(m.M42) > MaxTranslation ||
+            MathF.Abs(m.M43) > MaxTranslation)
+        {
+            return System.Numerics.Matrix4x4.Identity;
+        }
+
+        return m;
+    }
+
+    private static void ComputeBatchBounds(
         CirVertex[] vertices,
         System.Numerics.Matrix4x4[] boneWorldMatrices,
         ref Vector3D<float> min,
         ref Vector3D<float> max,
         ref bool any)
     {
-        var data = new float[vertices.Length * FloatsPerVertex];
-
+        const float MaxSanePositionMagnitude = 100_000f;
         for (int i = 0; i < vertices.Length; i++)
         {
             CirVertex v = vertices[i];
-
             System.Numerics.Matrix4x4 m1 = BoneMatrixOrIdentity(boneWorldMatrices, v.BoneIndex1);
             System.Numerics.Matrix4x4 m2 = BoneMatrixOrIdentity(boneWorldMatrices, v.BoneIndex2);
 
             var localPos1 = new System.Numerics.Vector3(v.PosX1, v.PosY1, v.PosZ1);
             var localPos2 = new System.Numerics.Vector3(v.PosX2, v.PosY2, v.PosZ2);
-            System.Numerics.Vector3 worldPos1 = System.Numerics.Vector3.Transform(localPos1, m1);
-            System.Numerics.Vector3 worldPos2 = System.Numerics.Vector3.Transform(localPos2, m2);
-            System.Numerics.Vector3 pos = (worldPos1 * v.BoneWeight) + (worldPos2 * (1f - v.BoneWeight));
+            System.Numerics.Vector3 pos =
+                (System.Numerics.Vector3.Transform(localPos1, m1) * v.BoneWeight) +
+                (System.Numerics.Vector3.Transform(localPos2, m2) * (1f - v.BoneWeight));
 
-            var localNormal = new System.Numerics.Vector3(v.NormalX, v.NormalY, v.NormalZ);
-            System.Numerics.Vector3 worldNormal1 = System.Numerics.Vector3.TransformNormal(localNormal, m1);
-            System.Numerics.Vector3 worldNormal2 = System.Numerics.Vector3.TransformNormal(localNormal, m2);
-            System.Numerics.Vector3 normal = (worldNormal1 * v.BoneWeight) + (worldNormal2 * (1f - v.BoneWeight));
-            if (normal.LengthSquared() > 1e-12f)
-                normal = System.Numerics.Vector3.Normalize(normal);
-
-            // Sanitize NaN/Infinity and finite-but-enormous positions before they reach the GPU: a
-            // pathological triangle spanning an astronomical extent can trip Windows' TDR watchdog and
-            // crash the GL context. Can happen when an .ani clip is sampled against a skeleton it wasn't
-            // authored for.
-            const float MaxSanePositionMagnitude = 100_000f; // Real character meshes are single-digit units.
-            bool posOutOfRange = IsFinite(pos) && pos.LengthSquared() > MaxSanePositionMagnitude * MaxSanePositionMagnitude;
-            if (!IsFinite(pos) || !IsFinite(normal) || posOutOfRange)
-            {
-                pos = System.Numerics.Vector3.Zero;
-                normal = System.Numerics.Vector3.UnitY;
-            }
-
-            int o = i * FloatsPerVertex;
-            data[o + 0] = pos.X;
-            data[o + 1] = pos.Y;
-            data[o + 2] = pos.Z;
-            data[o + 3] = normal.X;
-            data[o + 4] = normal.Y;
-            data[o + 5] = normal.Z;
-            data[o + 6] = v.TextureS;
-            data[o + 7] = v.TextureT;
+            if (!IsFinite(pos) || pos.LengthSquared() > MaxSanePositionMagnitude * MaxSanePositionMagnitude)
+                continue;
 
             var p = new Vector3D<float>(pos.X, pos.Y, pos.Z);
             min = Vector3D.Min(min, p);
             max = Vector3D.Max(max, p);
             any = true;
         }
+    }
 
+    private static float[] BuildStaticVertexData(CirVertex[] vertices)
+    {
+        var data = new float[vertices.Length * FloatsPerVertex];
+        for (int i = 0; i < vertices.Length; i++)
+        {
+            CirVertex v = vertices[i];
+            int o = i * FloatsPerVertex;
+            data[o + 0] = v.PosX1;
+            data[o + 1] = v.PosY1;
+            data[o + 2] = v.PosZ1;
+            data[o + 3] = v.PosX2;
+            data[o + 4] = v.PosY2;
+            data[o + 5] = v.PosZ2;
+            data[o + 6] = v.NormalX;
+            data[o + 7] = v.NormalY;
+            data[o + 8] = v.NormalZ;
+            data[o + 9] = v.TextureS;
+            data[o + 10] = v.TextureT;
+            data[o + 11] = Math.Clamp(v.BoneIndex1, 0, MaxBones - 1);
+            data[o + 12] = Math.Clamp(v.BoneIndex2, 0, MaxBones - 1);
+            data[o + 13] = v.BoneWeight;
+        }
         return data;
     }
 
@@ -319,10 +373,8 @@ public sealed class ModelRenderer : IDisposable
         uint vbo = _gl.GenBuffer();
         _gl.BindBuffer(BufferTargetARB.ArrayBuffer, vbo);
 
-        // Allocate storage only; the real vertex data is filled in by ApplyPose. DynamicDraw because the
-        // buffer is re-uploaded every animation frame during playback.
-        var placeholder = new float[vertices.Length * FloatsPerVertex];
-        _gl.BufferData<float>(BufferTargetARB.ArrayBuffer, new ReadOnlySpan<float>(placeholder), BufferUsageARB.DynamicDraw);
+        float[] vertexData = BuildStaticVertexData(vertices);
+        _gl.BufferData<float>(BufferTargetARB.ArrayBuffer, new ReadOnlySpan<float>(vertexData), BufferUsageARB.StaticDraw);
 
         uint ebo = _gl.GenBuffer();
         _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, ebo);
@@ -333,8 +385,14 @@ public sealed class ModelRenderer : IDisposable
         _gl.EnableVertexAttribArray(0);
         _gl.VertexAttribPointer(1, 3, VertexAttribPointerType.Float, false, stride, (void*)(3 * sizeof(float)));
         _gl.EnableVertexAttribArray(1);
-        _gl.VertexAttribPointer(2, 2, VertexAttribPointerType.Float, false, stride, (void*)(6 * sizeof(float)));
+        _gl.VertexAttribPointer(2, 3, VertexAttribPointerType.Float, false, stride, (void*)(6 * sizeof(float)));
         _gl.EnableVertexAttribArray(2);
+        _gl.VertexAttribPointer(3, 2, VertexAttribPointerType.Float, false, stride, (void*)(9 * sizeof(float)));
+        _gl.EnableVertexAttribArray(3);
+        _gl.VertexAttribPointer(4, 2, VertexAttribPointerType.Float, false, stride, (void*)(11 * sizeof(float)));
+        _gl.EnableVertexAttribArray(4);
+        _gl.VertexAttribPointer(5, 1, VertexAttribPointerType.Float, false, stride, (void*)(13 * sizeof(float)));
+        _gl.EnableVertexAttribArray(5);
 
         _gl.BindVertexArray(0);
 
@@ -497,6 +555,54 @@ public sealed class ModelRenderer : IDisposable
         width = Math.Max(1, width);
         height = Math.Max(1, height);
 
+        ReadFrameToBuffer(width, height, camera);
+
+        int stride = width * 4;
+        var flipped = new byte[stride * height];
+        fixed (byte* src = _readbackBuffer)
+        fixed (byte* dst = flipped)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                System.Buffer.MemoryCopy(
+                    src + ((height - 1 - y) * stride),
+                    dst + (y * stride),
+                    stride,
+                    stride);
+            }
+        }
+
+        return flipped;
+    }
+
+    /// <summary>
+    /// Renders the current model and writes top-down BGRA32 rows directly into
+    /// <paramref name="destAddress"/> without allocating per-frame pixel arrays.
+    /// </summary>
+    public unsafe void RenderFrameInto(int width, int height, OrbitCamera camera, IntPtr destAddress, int destRowBytes)
+    {
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
+
+        ReadFrameToBuffer(width, height, camera);
+
+        int srcStride = width * 4;
+        byte* dstBase = (byte*)destAddress;
+        fixed (byte* src = _readbackBuffer)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                System.Buffer.MemoryCopy(
+                    src + ((height - 1 - y) * srcStride),
+                    dstBase + (y * destRowBytes),
+                    destRowBytes,
+                    srcStride);
+            }
+        }
+    }
+
+    private unsafe void ReadFrameToBuffer(int width, int height, OrbitCamera camera)
+    {
         MakeCurrent();
         EnsureFramebuffer(width, height);
 
@@ -538,15 +644,10 @@ public sealed class ModelRenderer : IDisposable
 
             if (ShowWireframe)
             {
-                // Second pass: draw the same geometry as unlit lines using polygon-mode LINE. A small depth
-                // offset pushes the lines toward the camera so they don't z-fight the shaded surface.
                 _gl.PolygonMode(TriangleFace.FrontAndBack, PolygonMode.Line);
                 _gl.Enable(EnableCap.PolygonOffsetLine);
                 _gl.PolygonOffset(-1f, -1f);
 
-                // Bind a 1x1 white texture-substitute by using the fragment shader's default when nothing is
-                // bound; we don't have one, so bind whatever texture is convenient. The lit shader will
-                // sample a mostly-uniform colour, which is fine for wireframe purposes.
                 foreach (MaterialBatch batch in _batches)
                 {
                     _gl.BindVertexArray(batch.Vao);
@@ -560,16 +661,16 @@ public sealed class ModelRenderer : IDisposable
             _gl.BindVertexArray(0);
         }
 
-        // glReadPixels returns rows bottom-up; WriteableBitmap/DecodedImage want top-down, so flip here.
-        var raw = new byte[width * height * 4];
-        fixed (byte* p = raw)
+        int needed = width * height * 4;
+        if (_readbackBuffer.Length < needed)
+            _readbackBuffer = new byte[needed];
+
+        fixed (byte* p = _readbackBuffer)
         {
             _gl.ReadPixels(0, 0, (uint)width, (uint)height, PixelFormat.Bgra, PixelType.UnsignedByte, p);
         }
 
         _gl.BindFramebuffer(FramebufferTarget.Framebuffer, 0);
-
-        return FlipRows(raw, width, height);
     }
 
     private void EnsureFramebuffer(int width, int height)

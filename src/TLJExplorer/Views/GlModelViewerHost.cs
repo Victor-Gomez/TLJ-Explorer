@@ -45,7 +45,8 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
     private WriteableBitmap? _bitmap;
     private bool _hasModel;
     private bool _dirty;
-    private bool _frameLoopActive;
+    private bool _isLoaded;
+    private bool _framePending;
 
     private Point? _lastPointerPos;
     private bool _orbiting;
@@ -85,21 +86,26 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
 
     private void HookFrameLoop()
     {
-        if (_frameLoopActive)
-            return;
-
-        _frameLoopActive = true;
-        RequestNextFrame();
+        _isLoaded = true;
+        ScheduleFrameIfNeeded();
     }
 
-    private void UnhookFrameLoop() => _frameLoopActive = false;
-
-    private void RequestNextFrame()
+    private void UnhookFrameLoop()
     {
-        if (!_frameLoopActive)
+        _isLoaded = false;
+        _framePending = false;
+    }
+
+    private void ScheduleFrameIfNeeded()
+    {
+        if (!_isLoaded || _framePending || (!_isPlaying && !_dirty))
             return;
 
-        TopLevel.GetTopLevel(this)?.RequestAnimationFrame(OnFrame);
+        if (TopLevel.GetTopLevel(this) is { } topLevel)
+        {
+            _framePending = true;
+            topLevel.RequestAnimationFrame(OnFrame);
+        }
     }
 
     /// <summary>
@@ -341,11 +347,16 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
         RequestRedraw();
     }
 
-    private void RequestRedraw() => _dirty = true;
+    private void RequestRedraw()
+    {
+        _dirty = true;
+        ScheduleFrameIfNeeded();
+    }
 
     private void OnFrame(TimeSpan renderingTime)
     {
-        if (!_frameLoopActive)
+        _framePending = false;
+        if (!_isLoaded)
             return;
 
         if (_isPlaying && _animation is not null)
@@ -369,12 +380,12 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
         if (_dirty && TryRenderNow())
             _dirty = false;
 
-        RequestNextFrame();
+        ScheduleFrameIfNeeded();
     }
 
     /// <summary>Renders and blits one frame. Returns <see langword="false"/> when the panel has no valid
     /// layout size yet; the caller uses this to retry on the next frame.</summary>
-    private unsafe bool TryRenderNow()
+    private bool TryRenderNow()
     {
         if (!_hasModel)
             return true;
@@ -385,7 +396,6 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
             return false;
 
         var camera = new OrbitCamera(_target, _yaw, _pitch, _distance);
-        byte[] pixels = Renderer.RenderFrame(width, height, camera);
 
         if (_bitmap is null || _bitmap.PixelSize.Width != width || _bitmap.PixelSize.Height != height)
         {
@@ -393,18 +403,9 @@ public sealed class GlModelViewerHost : ContentControl, IDisposable
             _image.Source = _bitmap;
         }
 
-        int stride = width * 4;
         using (ILockedFramebuffer fb = _bitmap.Lock())
         {
-            if (fb.RowBytes == stride)
-            {
-                Marshal.Copy(pixels, 0, fb.Address, pixels.Length);
-            }
-            else
-            {
-                for (int y = 0; y < height; y++)
-                    Marshal.Copy(pixels, y * stride, fb.Address + (y * fb.RowBytes), stride);
-            }
+            Renderer.RenderFrameInto(width, height, camera, fb.Address, fb.RowBytes);
         }
 
         _image.InvalidateVisual();

@@ -32,7 +32,8 @@ public static class SceneComposer
         FsNode sceneFolder,
         VirtualFileSystem vfs,
         AppSettings settings,
-        TempFileTracker tempFiles)
+        TempFileTracker tempFiles,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(layers);
         ArgumentNullException.ThrowIfNull(sceneFolder);
@@ -57,12 +58,16 @@ public static class SceneComposer
         int backdropIndex = -1;
         for (int i = 0; i < layers.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (layers[i].Kind != XrcSceneLayerKind.Backdrop)
                 continue;
 
             Log.Info($"SceneComposer trying backdrop layer[{i}]=\"{layers[i].FileName}\" sibling={(siblings.ContainsKey(layers[i].FileName) ? "yes" : "no")}");
-            backdropOriginal = TryDecodeStillImage(layers[i].FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Original);
+            bool hasActiveMod = siblings.TryGetValue(layers[i].FileName, out FsNode? bdNode) && bdNode.HasMod && vfs.LoadMods;
             backdrop = TryDecodeStillImage(layers[i].FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Preferred);
+            backdropOriginal = hasActiveMod
+                ? TryDecodeStillImage(layers[i].FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Original)
+                : backdrop;
             Log.Info($"SceneComposer backdrop layer[{i}] original={(backdropOriginal is null ? "null" : $"{backdropOriginal.Value.Image.Width}x{backdropOriginal.Value.Image.Height}")} preferred={(backdrop is null ? "null" : $"{backdrop.Value.Image.Width}x{backdrop.Value.Image.Height} premul={backdrop.Value.IsPremultiplied}")}");
             if (backdrop is not null && backdropOriginal is not null)
             {
@@ -95,6 +100,7 @@ public static class SceneComposer
         // Any further static images (rare) blit into the base; videos become animated overlays.
         for (int i = 0; i < layers.Count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (i == backdropIndex)
                 continue;
 
@@ -103,8 +109,11 @@ public static class SceneComposer
 
             if (ext is ".xmg" or ".tm")
             {
-                DecodedSprite? authored = TryDecodeStillImage(layer.FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Original);
+                bool hasActiveMod = siblings.TryGetValue(layer.FileName, out FsNode? spNode) && spNode.HasMod && vfs.LoadMods;
                 DecodedSprite? preferred = TryDecodeStillImage(layer.FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Preferred);
+                DecodedSprite? authored = hasActiveMod
+                    ? TryDecodeStillImage(layer.FileName, siblings, vfs, settings, VirtualFileSystem.OpenVariant.Original)
+                    : preferred;
                 DecodedSprite? sprite = preferred ?? authored;
                 if (sprite is null)
                     continue;
@@ -130,7 +139,7 @@ public static class SceneComposer
             }
             else if (ext is ".bbb" or ".sss")
             {
-                SceneAnimatedOverlay? overlay = TryExtractOverlay(layer, siblings, vfs, settings, tempFiles, scale);
+                SceneAnimatedOverlay? overlay = TryExtractOverlay(layer, siblings, vfs, settings, tempFiles, scale, cancellationToken);
                 if (overlay is not null)
                     overlays.Add(overlay);
             }
@@ -221,30 +230,35 @@ public static class SceneComposer
         VirtualFileSystem vfs,
         AppSettings settings,
         TempFileTracker tempFiles,
-        double scale)
+        double scale,
+        CancellationToken cancellationToken)
     {
         if (!siblings.TryGetValue(layer.FileName, out FsNode? node))
             return null;
 
         try
         {
-            // Unwrap .bbb/.sss to a raw .bik/.smk so ffmpeg can decode it.
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Unwrap .bbb/.sss to a cached raw .bik/.smk so ffmpeg can decode it.
             string ext = Path.GetExtension(layer.FileName);
             string extractedExt = ContainerUnwrap.GetExtractedExtension(ext);
-            string rawPath = tempFiles.CreateTempFile(extractedExt);
-            using (Stream src = vfs.OpenFile(node))
-                ContainerUnwrap.ExtractToFile(src, rawPath);
+            string cacheKey = $"overlayraw:{node.GetPath()}:{(node.HasMod && vfs.LoadMods ? node.ModPath : "orig")}:{extractedExt}";
+            if (!tempFiles.TryGetCachedFile(cacheKey, out string rawPath))
+            {
+                rawPath = tempFiles.CreateTempFile(extractedExt);
+                using (Stream src = vfs.OpenFile(node))
+                    ContainerUnwrap.ExtractToFile(src, rawPath);
+                tempFiles.RegisterCachedFile(cacheKey, rawPath);
+            }
 
-            string frameDir = tempFiles.CreateTempDirectory();
-            FfmpegTranscoder.FrameExtractResult result = FfmpegTranscoder.ExtractFrames(
-                rawPath, settings.FfmpegPath, frameDir);
+            FfmpegTranscoder.FrameBitmapResult result = FfmpegTranscoder.ExtractFrameBitmaps(
+                rawPath, settings.FfmpegPath, cancellationToken: cancellationToken);
 
-            if (!result.Success || result.FramePaths.Count == 0)
+            if (!result.Success || result.Frames.Count == 0)
                 return null;
 
-            var frames = new List<Bitmap>(result.FramePaths.Count);
-            foreach (string path in result.FramePaths)
-                frames.Add(new Bitmap(path));
+            IReadOnlyList<Bitmap> frames = result.Frames;
 
             // Animated overlays live as separate Image controls on the scene Canvas. Position AND size
             // scale with the backdrop -- Avalonia's Image stretches to its Width/Height allocation, so
@@ -254,6 +268,10 @@ public static class SceneComposer
             int overlayW = Math.Max(1, (int)Math.Round(frames[0].PixelSize.Width * scale));
             int overlayH = Math.Max(1, (int)Math.Round(frames[0].PixelSize.Height * scale));
             return new SceneAnimatedOverlay(layer.Name, overlayX, overlayY, overlayW, overlayH, frames, result.Fps);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {

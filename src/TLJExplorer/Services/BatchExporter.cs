@@ -106,22 +106,23 @@ public static class BatchExporter
 
     private static BatchExportResult ExportOne(FsNode file, VirtualFileSystem vfs, string destinationDir, string stem, BatchImageFormat imageFormat, BatchModelFormat modelFormat)
     {
-        string ext = Path.GetExtension(file.Name).ToLowerInvariant();
+        string ext = vfs.GetEffectiveExtension(file);
         string imgExt = imageFormat == BatchImageFormat.Png ? ".png" : ".tga";
 
         switch (ext)
         {
             case ".xmg":
+            case ".png":
             {
-                using Stream s = vfs.OpenFile(file);
-                DecodedImage img = XmgDecoder.Decode(s);
+                using Stream s = vfs.OpenFileBuffered(file);
+                DecodedImage img = PngToDecodedImage.DecodeXmgOrPng(s, XmgDecoder.Decode);
                 WriteImage(img, Path.Combine(destinationDir, SanitizeSegment(stem) + imgExt), imageFormat);
                 return BatchExportResult.Exported;
             }
 
             case ".tm":
             {
-                using Stream s = vfs.OpenFile(file);
+                using Stream s = vfs.OpenFileBuffered(file);
                 IReadOnlyList<TmEntry> entries = TmDecoder.Decode(s, useMipMap: false);
                 if (entries.Count == 0)
                     return BatchExportResult.SkippedUnsupported;
@@ -148,8 +149,9 @@ public static class BatchExporter
             }
 
             case ".ovs":
+            case ".ogg":
             {
-                using Stream s = vfs.OpenFile(file);
+                using Stream s = vfs.OpenFileBuffered(file);
                 using var outFile = new FileStream(Path.Combine(destinationDir, SanitizeSegment(stem) + ".wav"), FileMode.Create, FileAccess.Write);
                 OggDecoder.DecodeToWav(s, outFile);
                 return BatchExportResult.Exported;
@@ -160,7 +162,7 @@ public static class BatchExporter
             case ".ssn":
             case ".sn":
             {
-                using Stream s = vfs.OpenFile(file);
+                using Stream s = vfs.OpenFileBuffered(file);
                 using var outFile = new FileStream(Path.Combine(destinationDir, SanitizeSegment(stem) + ".wav"), FileMode.Create, FileAccess.Write);
                 IsnDecoder.DecodeToWav(s, outFile);
                 return BatchExportResult.Exported;
@@ -169,7 +171,7 @@ public static class BatchExporter
             case ".cir":
             {
                 CirModel model;
-                using (Stream s = vfs.OpenFile(file))
+                using (Stream s = vfs.OpenFileBuffered(file))
                     model = CirDecoder.Decode(s);
 
                 // Look for a same-folder ANI to use as the bind pose so exported CIR characters open
@@ -193,7 +195,7 @@ public static class BatchExporter
 
             case ".biff":
             {
-                using Stream s = vfs.OpenFile(file);
+                using Stream s = vfs.OpenFileBuffered(file);
                 BiffMesh mesh = BiffMeshReader.Read(s);
                 CirModel cir = BiffToCirAdapter.ToCirModel(mesh);
                 // BIFF props have their transform baked into vertices already — no bind pose needed.

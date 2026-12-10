@@ -14,41 +14,7 @@ namespace TLJExplorer.Services;
 /// </summary>
 public static class ResourceLoader
 {
-    // Files at or below this size get slurped into memory once so decoders can read from a MemoryStream
-    // instead of hammering the archive with millions of tiny per-byte reads. Above this cap we fall back
-    // to the archive-window stream directly -- the decoder pays the streaming cost, but we don't blow up
-    // working set on the occasional huge asset (large videos, etc).
-    private const long InMemoryDecodeLimit = 32L * 1024 * 1024;
-
-    /// <summary>
-    /// Opens <paramref name="node"/> via the VFS, then pre-buffers into a <see cref="MemoryStream"/> when
-    /// it's small enough. Fully in-memory reads are 10-100x cheaper for decoders that walk bytes one at a
-    /// time; the archive-window stream stays fine for the giant assets that would blow up working set.
-    /// </summary>
-    private static Stream OpenBuffered(VirtualFileSystem vfs, FsNode node, VirtualFileSystem.OpenVariant variant)
-    {
-        Stream raw = vfs.OpenFile(node, variant);
-        if (raw is MemoryStream || !raw.CanSeek || raw.Length > InMemoryDecodeLimit)
-            return raw;
-
-        try
-        {
-            int size = checked((int)raw.Length);
-            var buffer = new byte[size];
-            int read = 0;
-            while (read < size)
-            {
-                int n = raw.Read(buffer, read, size - read);
-                if (n <= 0) break;
-                read += n;
-            }
-            return new MemoryStream(buffer, 0, read, writable: false, publiclyVisible: true);
-        }
-        finally
-        {
-            raw.Dispose();
-        }
-    }
+    /// <summary>Forces a raw hex-dump load regardless of extension -- backs the "Export Raw..." feature.</summary>
 
     /// <summary>
     /// Loads and decodes <paramref name="node"/> according to its extension. Never throws: decode
@@ -69,8 +35,8 @@ public static class ResourceLoader
 
         try
         {
-            using Stream stream = OpenBuffered(vfs, node, variant);
-            string ext = EffectiveExtension(node, vfs, variant);
+            using Stream stream = vfs.OpenFileBuffered(node, variant);
+            string ext = vfs.GetEffectiveExtension(node, variant);
 
             // Note the mod-side extensions sitting next to the archive ones: when a mod overrides an
             // entry, the extension we dispatch on is the MOD file's, not the archive entry's (see
@@ -81,10 +47,10 @@ public static class ResourceLoader
             {
                 ".xmg" or ".png" => LoadXmg(node, stream),
                 ".tm" => LoadTm(node, stream, settings),
-                ".ovs" or ".ogg" => LoadOvsSound(node, stream, tempFiles),
-                ".isn" or ".iss" or ".ssn" or ".sn" => LoadIsnSound(node, stream, tempFiles),
-                ".sss" or ".smk" => LoadVideo(stream, tempFiles, ".smk", "Smacker"),
-                ".bbb" or ".bik" => LoadVideo(stream, tempFiles, ".bik", "Bink"),
+                ".ovs" or ".ogg" => LoadOvsSound(node, vfs, variant, stream, tempFiles),
+                ".isn" or ".iss" or ".ssn" or ".sn" => LoadIsnSound(node, vfs, variant, stream, tempFiles),
+                ".sss" or ".smk" => LoadVideo(node, vfs, variant, stream, tempFiles, ".smk", "Smacker"),
+                ".bbb" or ".bik" => LoadVideo(node, vfs, variant, stream, tempFiles, ".bik", "Bink"),
                 ".cir" => LoadCir(node, stream),
                 ".ani" => LoadAni(node, stream),
                 ".xrc" => new TextResource(XrcDisplayDump.DumpAsText(stream)),
@@ -104,7 +70,12 @@ public static class ResourceLoader
     /// file child named <c>&lt;folder&gt;.xrc</c>, or that XRC declares no drawable layers/backdrop. Never
     /// throws; decode failures become an <see cref="ErrorResource"/>.
     /// </summary>
-    public static ResourceContent? LoadScene(FsNode folder, VirtualFileSystem vfs, AppSettings settings, TempFileTracker tempFiles)
+    public static ResourceContent? LoadScene(
+        FsNode folder,
+        VirtualFileSystem vfs,
+        AppSettings settings,
+        TempFileTracker tempFiles,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(folder);
         ArgumentNullException.ThrowIfNull(vfs);
@@ -135,34 +106,37 @@ public static class ResourceLoader
         Exception? lastException = null;
         foreach (FsNode xrcNode in xrcCandidates)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 IReadOnlyList<XrcSceneLayer> layers;
-                using (Stream stream = vfs.OpenFile(xrcNode))
-                    layers = XrcSceneModel.Read(stream);
-                Log.Info($"LoadScene folder=\"{folder.Name}\" trying xrc=\"{xrcNode.Name}\" layers={layers.Count}");
-
-                // Opt-in diagnostic dump: toggle "Dump Scene Diagnostics" in the Options menu to get a
-                // per-scene table of every Item's subtype/enabled/position/asset plus all item-enable
-                // script calls, written to %TEMP%\TLJExplorer_last_scene_items.txt for post-mortem
-                // inspection. Off by default -- neither costs nor artifacts on typical runs.
-                if (settings.DumpSceneDiagnostics)
+                using (Stream stream = vfs.OpenFileBuffered(xrcNode))
                 {
-                    XrcSceneModel.SceneDiagnostics diagnostics;
-                    using (Stream diagStream = vfs.OpenFile(xrcNode))
-                        diagnostics = XrcSceneModel.Diagnose(diagStream);
-
-                    string diagPath = Path.Combine(Path.GetTempPath(), "TLJExplorer_last_scene_items.txt");
-                    File.WriteAllText(diagPath, FormatDiagnostics(folder.GetPath(), diagnostics));
+                    if (settings.DumpSceneDiagnostics)
+                    {
+                        XrcSceneModel.SceneDiagnostics diagnostics;
+                        (layers, diagnostics) = XrcSceneModel.ReadWithDiagnostics(stream);
+                        string diagPath = Path.Combine(Path.GetTempPath(), "TLJExplorer_last_scene_items.txt");
+                        File.WriteAllText(diagPath, FormatDiagnostics(folder.GetPath(), diagnostics));
+                    }
+                    else
+                    {
+                        layers = XrcSceneModel.Read(stream);
+                    }
                 }
+                Log.Info($"LoadScene folder=\"{folder.Name}\" trying xrc=\"{xrcNode.Name}\" layers={layers.Count}");
 
                 if (layers.Count == 0)
                     continue;
 
-                SceneComposer.Composition? composition = SceneComposer.Compose(layers, folder, vfs, settings, tempFiles);
+                SceneComposer.Composition? composition = SceneComposer.Compose(layers, folder, vfs, settings, tempFiles, cancellationToken);
                 Log.Info($"LoadScene folder=\"{folder.Name}\" xrc=\"{xrcNode.Name}\" composition={(composition is null ? "null (no backdrop)" : $"{composition.Base.PixelSize.Width}x{composition.Base.PixelSize.Height}, {composition.Overlays.Count} overlay(s)")}");
                 if (composition is not null)
                     return new SceneResource(composition.Base, composition.Overlays);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -286,8 +260,24 @@ public static class ResourceLoader
         return new ImageResource(images);
     }
 
-    private static SoundResource LoadOvsSound(FsNode node, Stream stream, TempFileTracker tempFiles)
+    private static string BuildMediaCacheKey(string prefix, FsNode node, VirtualFileSystem vfs, VirtualFileSystem.OpenVariant variant, string suffix)
     {
+        bool usingMod = variant switch
+        {
+            VirtualFileSystem.OpenVariant.Mod => node.HasMod,
+            VirtualFileSystem.OpenVariant.Preferred => node.HasMod && vfs.LoadMods,
+            _ => false,
+        };
+        string modStamp = usingMod && !string.IsNullOrEmpty(node.ModPath) ? node.ModPath! : "orig";
+        return $"{prefix}:{node.GetPath()}:{modStamp}:{suffix}";
+    }
+
+    private static SoundResource LoadOvsSound(FsNode node, VirtualFileSystem vfs, VirtualFileSystem.OpenVariant variant, Stream stream, TempFileTracker tempFiles)
+    {
+        string key = BuildMediaCacheKey("ovs", node, vfs, variant, ".wav");
+        if (tempFiles.TryGetCachedFile(key, out string cachedPath))
+            return new SoundResource(cachedPath, node.ExtendedInfo);
+
         // .ovs is an Ogg Vorbis stream wrapped verbatim; decode it ourselves (NVorbis, pure managed)
         // straight to WAV so playback doesn't depend on the host having an Ogg Vorbis codec available.
         string tempPath = tempFiles.CreateTempFile(".wav");
@@ -296,43 +286,35 @@ public static class ResourceLoader
             OggDecoder.DecodeToWav(stream, output);
         }
 
+        tempFiles.RegisterCachedFile(key, tempPath);
         return new SoundResource(tempPath, node.ExtendedInfo);
     }
 
-    private static SoundResource LoadIsnSound(FsNode node, Stream stream, TempFileTracker tempFiles)
+    private static SoundResource LoadIsnSound(FsNode node, VirtualFileSystem vfs, VirtualFileSystem.OpenVariant variant, Stream stream, TempFileTracker tempFiles)
     {
+        string key = BuildMediaCacheKey("isn", node, vfs, variant, ".wav");
+        if (tempFiles.TryGetCachedFile(key, out string cachedPath))
+            return new SoundResource(cachedPath, node.ExtendedInfo);
+
         string tempPath = tempFiles.CreateTempFile(".wav");
         using (var output = new FileStream(tempPath, FileMode.Create, FileAccess.Write))
         {
             IsnDecoder.DecodeToWav(stream, output);
         }
 
+        tempFiles.RegisterCachedFile(key, tempPath);
         return new SoundResource(tempPath, node.ExtendedInfo);
     }
 
-    /// <summary>
-    /// Returns the extension the loader dispatch should key on. Normally the node's own extension, but
-    /// when a mod file with a different container extension is being served (e.g. a <c>.bik</c> mod
-    /// overriding a <c>.sss</c> archive entry — TLJHD's Bink-for-Smacker swap), we key on the mod file's
-    /// extension so the temp file gets the right container extension for the downstream player.
-    /// </summary>
-    private static string EffectiveExtension(FsNode node, VirtualFileSystem vfs, VirtualFileSystem.OpenVariant variant)
+    private static ExternalVideoResource LoadVideo(FsNode node, VirtualFileSystem vfs, VirtualFileSystem.OpenVariant variant, Stream stream, TempFileTracker tempFiles, string extension, string kind)
     {
-        bool servingMod = variant switch
-        {
-            VirtualFileSystem.OpenVariant.Mod => node.HasMod,
-            VirtualFileSystem.OpenVariant.Preferred => node.HasMod && vfs.LoadMods,
-            _ => false,
-        };
+        string key = BuildMediaCacheKey("vid", node, vfs, variant, extension);
+        if (tempFiles.TryGetCachedFile(key, out string cachedPath))
+            return new ExternalVideoResource(cachedPath, kind);
 
-        string source = servingMod && !string.IsNullOrEmpty(node.ModPath) ? node.ModPath! : node.Name;
-        return Path.GetExtension(source).ToLowerInvariant();
-    }
-
-    private static ExternalVideoResource LoadVideo(Stream stream, TempFileTracker tempFiles, string extension, string kind)
-    {
         string tempPath = tempFiles.CreateTempFile(extension);
         ContainerUnwrap.ExtractToFile(stream, tempPath);
+        tempFiles.RegisterCachedFile(key, tempPath);
         return new ExternalVideoResource(tempPath, kind);
     }
 

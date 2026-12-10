@@ -11,13 +11,20 @@ namespace TLJExplorer.Services;
 /// to a <c>LibVLCSharp.Avalonia.VideoView</c>.
 /// </summary>
 /// <remarks>
-/// LibVLC's native events fire on its own callback threads, not the UI thread -- unlike WPF's
-/// MediaPlayer/MediaElement, whose events already arrive on the dispatcher. <see cref="MediaOpened"/> and
-/// <see cref="MediaEnded"/> are re-posted onto <see cref="Dispatcher.UIThread"/> here so callers can touch
-/// UI state directly, matching the WPF behavior callers were written against.
+/// LibVLC's native events fire on its own callback threads, not the UI thread. <see cref="MediaOpened"/>
+/// and <see cref="MediaEnded"/> are re-posted onto <see cref="Dispatcher.UIThread"/> here so callers can
+/// touch UI state directly. All transport commands (<see cref="Open"/>, <see cref="Play"/>,
+/// <see cref="Pause"/>, <see cref="Stop"/>, <see cref="Close"/>, <see cref="CloseAsync"/>) are serialized
+/// through a single ordered queue so an off-thread <see cref="CloseAsync"/> can never race with a
+/// subsequent <see cref="Open"/>/<see cref="Play"/>.
 /// </remarks>
 public sealed class LibVlcMediaPlayer : IDisposable
 {
+    private readonly object _queueLock = new();
+    private Task _tail = Task.CompletedTask;
+    private long _generation;
+    private bool _disposed;
+
     public MediaPlayer NativePlayer { get; }
 
     /// <summary>Fires once the media's duration becomes known -- the closest LibVLC analog of WPF
@@ -34,35 +41,90 @@ public sealed class LibVlcMediaPlayer : IDisposable
         NativePlayer.EndReached += (_, _) => Dispatcher.UIThread.Post(() => MediaEnded?.Invoke(this, EventArgs.Empty));
     }
 
+    private void Enqueue(Action action)
+    {
+        lock (_queueLock)
+        {
+            if (_disposed)
+                return;
+
+            _tail = _tail.ContinueWith(
+                _ =>
+                {
+                    if (!_disposed)
+                        action();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+    }
+
     /// <summary>Attaches <paramref name="path"/> as the current media without starting playback (mirrors
     /// WPF MediaPlayer's <c>Open</c>).</summary>
     public void Open(string path)
     {
-        using var media = new Media(LibVlcRuntime.Shared, path);
-        NativePlayer.Media = media;
+        Interlocked.Increment(ref _generation);
+        Enqueue(() =>
+        {
+            using var media = new Media(LibVlcRuntime.Shared, path);
+            NativePlayer.Media = media;
+        });
     }
 
-    public void Play() => NativePlayer.Play();
+    public void Play() => Enqueue(() => NativePlayer.Play());
 
-    public void Pause() => NativePlayer.Pause();
+    public void Pause() => Enqueue(() => NativePlayer.Pause());
 
-    public void Stop() => NativePlayer.Stop();
+    public void Stop()
+    {
+        Interlocked.Increment(ref _generation);
+        Enqueue(() => NativePlayer.Stop());
+    }
 
-    /// <summary>Detaches the current media (mirrors WPF MediaPlayer/MediaElement's <c>Close</c>).</summary>
+    /// <summary>Detaches the current media synchronously (mirrors WPF MediaPlayer/MediaElement's <c>Close</c>).</summary>
     public void Close()
     {
-        NativePlayer.Stop();
-        NativePlayer.Media = null;
+        Interlocked.Increment(ref _generation);
+        Task pending;
+        lock (_queueLock)
+        {
+            if (_disposed)
+                return;
+
+            pending = _tail = _tail.ContinueWith(
+                _ =>
+                {
+                    if (!_disposed)
+                    {
+                        NativePlayer.Stop();
+                        NativePlayer.Media = null;
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.None,
+                TaskScheduler.Default);
+        }
+
+        pending.GetAwaiter().GetResult();
     }
 
     /// <summary>
-    /// Fire-and-forget variant of <see cref="Close"/> that runs off the UI thread. <c>NativePlayer.Stop</c>
-    /// is synchronous and, when a track is actively playing, can block for tens to hundreds of ms while
-    /// LibVLC tears down its decoder/output -- long enough to visibly stall a tree click. Returns as soon
-    /// as the background task is queued; LibVLC's own APIs are thread-safe, so subsequent calls (Open on a
-    /// new track) can happen immediately without racing.
+    /// Non-blocking variant of <see cref="Close"/> that runs on the serialized command queue. If a newer
+    /// <see cref="Open"/> is queued before this executes, the stale close is skipped automatically.
     /// </summary>
-    public void CloseAsync() => Task.Run(Close);
+    public void CloseAsync()
+    {
+        long gen = Interlocked.Increment(ref _generation);
+        Enqueue(() =>
+        {
+            if (Volatile.Read(ref _generation) != gen)
+                return;
+
+            NativePlayer.Stop();
+            NativePlayer.Media = null;
+        });
+    }
 
     public bool HasDurationTimeSpan => NativePlayer.Length >= 0;
 
@@ -73,11 +135,23 @@ public sealed class LibVlcMediaPlayer : IDisposable
     public TimeSpan Position
     {
         get => TimeSpan.FromMilliseconds(Math.Max(0, NativePlayer.Time));
-        set => NativePlayer.Time = (long)value.TotalMilliseconds;
+        set => Enqueue(() => NativePlayer.Time = (long)value.TotalMilliseconds);
     }
 
     public void Dispose()
     {
+        Task tail;
+        lock (_queueLock)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            tail = _tail;
+        }
+
+        try { tail.Wait(TimeSpan.FromSeconds(1)); }
+        catch { }
+
         NativePlayer.Dispose();
     }
 }

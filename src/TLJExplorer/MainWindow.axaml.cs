@@ -85,6 +85,8 @@ public partial class MainWindow : Window
     private bool _videoDurationKnown;
 
     private readonly DispatcherTimer _searchDebounceTimer;
+    private readonly DispatcherTimer _settingsSaveTimer;
+    private int _filterGeneration;
 
     // Avalonia has no Window.IsInitialized; several ValueChanged handlers fire while InitializeComponent
     // is still wiring up named fields (sliders raise ValueChanged as soon as their XAML-declared Value is
@@ -143,6 +145,7 @@ public partial class MainWindow : Window
     // ---------------------------------------------------------------------
 
     private int _sceneLoadGeneration;
+    private CancellationTokenSource? _sceneLoadCts;
     private double _sceneZoom = 1.0;
     private DispatcherTimer? _sceneFrameTimer;
 
@@ -199,7 +202,13 @@ public partial class MainWindow : Window
 
         _modelPlaybackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         _modelPlaybackTimer.Tick += ModelPlaybackTimer_Tick;
-        _modelPlaybackTimer.Start();
+
+        _settingsSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+        _settingsSaveTimer.Tick += (_, _) =>
+        {
+            _settingsSaveTimer.Stop();
+            _settings.Save();
+        };
 
         TypeFilterCombo.ItemsSource = ResourceTypeFilter.Categories;
         TypeFilterCombo.SelectedIndex = 0;
@@ -218,7 +227,11 @@ public partial class MainWindow : Window
 
         Loaded += MainWindow_Loaded;
         RestoreWindowGeometry();
-        Closing += (_, _) => SaveWindowGeometry();
+        Closing += (_, _) =>
+        {
+            _settingsSaveTimer.Stop();
+            SaveWindowGeometry();
+        };
         Closed += (_, _) =>
         {
             // Guard on the backing field, not the lazy property: if the user never played a sound/video
@@ -231,6 +244,10 @@ public partial class MainWindow : Window
             }
             ModelViewerHost.Dispose();
             _modFolderWatcher?.Dispose();
+            _sceneLoadCts?.Cancel();
+            _sceneLoadCts?.Dispose();
+            _videoLoadCts?.Cancel();
+            _videoLoadCts?.Dispose();
         };
 
         // Wheel handlers need Tunnel routing to intercept before the ScrollViewer's own native scroll
@@ -344,8 +361,7 @@ public partial class MainWindow : Window
             // Context-aware: whichever panel is visible gets the space bar.
             if (ModelPanel.IsVisible && ModelViewerHost.HasAnimation)
             {
-                if (ModelViewerHost.IsPlaying) ModelViewerHost.Pause();
-                else ModelViewerHost.Play();
+                SetModelPlaying(!ModelViewerHost.IsPlaying);
                 e.Handled = true;
             }
             else if (SoundPanel.IsVisible)
@@ -719,6 +735,7 @@ public partial class MainWindow : Window
 
         if (typeFilter == ResourceTypeFilter.All && searchText.Length == 0 && !hideLocalized)
         {
+            _filterGeneration++;
             var rootVm = new FsNodeViewModel(vfs.Root, vfs) { IsExpanded = true };
             Tree.ItemsSource = new[] { rootVm };
             SetStatus($"Loaded \"{vfs.BaseDir}\".");
@@ -726,58 +743,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        int generation = ++_filterGeneration;
         SetStatus("Filtering...");
-
-        bool Matches(FsNode node) =>
-            (!hideLocalized || !node.IsLocalized) &&
-            typeFilter.Matches(node) &&
-            (searchText.Length == 0 || MatchesSearch(node, searchText));
-
-        static string? ExtractSubtitleMatch(FsNode node, string searchText)
-        {
-            if (searchText.Length == 0 || node.ExtendedInfo is not { Length: > 0 } lines)
-                return null;
-
-            // Ignore the "[soundName]" header line; we want the actual subtitle text. If the file-name
-            // itself matched, no subtitle line is highlighted -- the user already sees the file name.
-            if (node.DisplayName.Contains(searchText, StringComparison.OrdinalIgnoreCase))
-                return null;
-
-            foreach (string line in lines)
-            {
-                if (string.IsNullOrEmpty(line) || line.StartsWith('['))
-                    continue;
-                if (line.Contains(searchText, StringComparison.OrdinalIgnoreCase))
-                    return line;
-            }
-            return null;
-        }
-
-        static bool MatchesSearch(FsNode node, string searchText)
-        {
-            if (node.DisplayName.Contains(searchText, StringComparison.OrdinalIgnoreCase))
-                return true;
-
-            // Full-text search: any subtitle/dialogue line attached to the node (see XrcStructureReader
-            // TypeDialogue -> ExtendedInfo) also counts as a match. Makes the tree filter usable as a
-            // "find that line where X says Y" tool for the entire game's dialogue.
-            if (node.ExtendedInfo is { Length: > 0 } lines)
-            {
-                foreach (string line in lines)
-                {
-                    if (!string.IsNullOrEmpty(line) && line.Contains(searchText, StringComparison.OrdinalIgnoreCase))
-                        return true;
-                }
-            }
-
-            return false;
-        }
 
         FsNodeViewModel? filteredRoot = await Task.Run(() => FsNodeViewModel.BuildFiltered(
             vfs.Root,
             vfs,
-            Matches,
-            extractSubtitleMatch: n => ExtractSubtitleMatch(n, searchText)));
+            n => TreeSearchFilter.Matches(n, typeFilter, searchText, hideLocalized),
+            extractSubtitleMatch: n => TreeSearchFilter.ExtractSubtitleMatch(n, searchText)));
+
+        if (generation != _filterGeneration || !ReferenceEquals(_vfs, vfs))
+            return;
 
         // Only the root auto-expands (same as the normal unfiltered tree) -- deeper matching folders
         // stay collapsed so a broad type filter doesn't force the whole tree open.
@@ -2244,7 +2220,8 @@ public partial class MainWindow : Window
         if (_settings.LastSelectedPath.TryGetValue(_vfs.BaseDir, out string? existing) && existing == path)
             return;
         _settings.LastSelectedPath[_vfs.BaseDir] = path;
-        _settings.Save();
+        _settingsSaveTimer.Stop();
+        _settingsSaveTimer.Start();
     }
 
     /// <summary>
@@ -2267,6 +2244,11 @@ public partial class MainWindow : Window
         _currentContent = null;
 
         int generation = ++_sceneLoadGeneration;
+        _sceneLoadCts?.Cancel();
+        _sceneLoadCts?.Dispose();
+        _sceneLoadCts = new CancellationTokenSource();
+        CancellationToken ct = _sceneLoadCts.Token;
+
         ClearContentPanels();
         ScenePanel.IsVisible = true;
         SceneStatusText.Text = "Rendering scene...";
@@ -2284,7 +2266,11 @@ public partial class MainWindow : Window
         try
         {
             scene = await Task.Run(
-                () => ResourceLoader.LoadScene(folder, vfs, settings, tempFiles));
+                () => ResourceLoader.LoadScene(folder, vfs, settings, tempFiles, ct), ct);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
         }
         catch (Exception ex)
         {
@@ -2333,6 +2319,7 @@ public partial class MainWindow : Window
             return;
 
         StopSound();
+        _sceneLoadCts?.Cancel();
         _selectedNode = node;
 
         // Special-case .ani: users almost always want to *see the animation* on its model, not read the
@@ -2447,6 +2434,7 @@ public partial class MainWindow : Window
 
         // Bump the generation so any in-flight background texture load for the previous model is dropped.
         _modelLoadGeneration++;
+        _modelPlaybackTimer.Stop();
         ModelViewerHost.ClearModel();
 
         _currentModel = null;
@@ -3129,6 +3117,16 @@ public partial class MainWindow : Window
             _sceneFrameTimer = null;
         }
 
+        foreach (SceneOverlayInstance overlay in _sceneOverlays)
+        {
+            overlay.ImageControl.Source = null;
+            foreach (Bitmap frame in overlay.Frames)
+            {
+                try { frame.Dispose(); }
+                catch { }
+            }
+        }
+
         _sceneOverlays.Clear();
     }
 
@@ -3502,8 +3500,7 @@ public partial class MainWindow : Window
             using Stream stream = _vfs.OpenFile(node);
             AniAnimation animation = AniDecoder.Decode(stream);
             ModelViewerHost.LoadAnimation(animation);
-            if (autoPlay)
-                ModelViewerHost.Play();
+            SetModelPlaying(autoPlay);
         }
         catch (Exception ex)
         {
@@ -3766,16 +3763,25 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ModelPlayPauseButton_Click(object? sender, RoutedEventArgs e)
+    private void SetModelPlaying(bool playing)
     {
-        if (ModelViewerHost.IsPlaying)
+        if (playing)
         {
-            ModelViewerHost.Pause();
+            ModelViewerHost.Play();
+            _modelPlaybackTimer.Start();
         }
         else
         {
-            ModelViewerHost.Play();
+            ModelViewerHost.Pause();
+            _modelPlaybackTimer.Stop();
         }
+
+        ModelPlayPauseButton.Content = ModelViewerHost.IsPlaying ? "Pause" : "Play";
+    }
+
+    private void ModelPlayPauseButton_Click(object? sender, RoutedEventArgs e)
+    {
+        SetModelPlaying(!ModelViewerHost.IsPlaying);
     }
 
     private void ModelLoopCheck_Changed(object? sender, RoutedEventArgs e) =>
@@ -4149,10 +4155,11 @@ public partial class MainWindow : Window
     private void StopSound()
     {
         _positionTimer.Stop();
-        // CloseAsync so a tree click that switches away from a currently-playing sound doesn't wait
-        // for LibVLC's synchronous Stop -- see LibVlcMediaPlayer.CloseAsync. Subsequent Open on a new
-        // sound races safely (LibVLC's own APIs are thread-safe).
-        _mediaPlayer.CloseAsync();
+        if (_mediaPlayerBacking is not null)
+        {
+            // CloseAsync runs on a serialized queue so a subsequent Open/Play cannot be clobbered.
+            _mediaPlayerBacking.CloseAsync();
+        }
         WaveformImage.Source = null;
     }
 
@@ -4250,6 +4257,7 @@ public partial class MainWindow : Window
     // ---------------------------------------------------------------------
 
     private int _videoLoadGeneration;
+    private CancellationTokenSource? _videoLoadCts;
     private bool _videoIsPlaying;
     private ExternalVideoResource? _currentVideo;
 
@@ -4276,6 +4284,11 @@ public partial class MainWindow : Window
         }
 
         int generation = ++_videoLoadGeneration;
+        _videoLoadCts?.Cancel();
+        _videoLoadCts?.Dispose();
+        _videoLoadCts = new CancellationTokenSource();
+        CancellationToken ct = _videoLoadCts.Token;
+
         string ffmpegPath = _settings.FfmpegPath;
         string rawPath = video.TempFilePath;
         string? bgColor = _settings.RemoveVideoBackground ? _settings.VideoBackgroundColor : null;
@@ -4284,7 +4297,25 @@ public partial class MainWindow : Window
         // Fluent theme background differs -- e.g. light theme, or a slightly-different dark shade).
         string overlayColor = ResolveOverlayColorFromBackground();
 
-        TranscodeResult result = await Task.Run(() => FfmpegTranscoder.TranscodeToMp4(rawPath, ffmpegPath, _tempFiles, bgColor, overlayColor));
+        string mp4CacheKey = $"mp4:{rawPath}:{bgColor ?? "none"}:{overlayColor}";
+        TranscodeResult result;
+        if (_tempFiles.TryGetCachedFile(mp4CacheKey, out string cachedMp4))
+        {
+            result = TranscodeResult.Ok(cachedMp4);
+        }
+        else
+        {
+            try
+            {
+                result = await Task.Run(() => FfmpegTranscoder.TranscodeToMp4(rawPath, ffmpegPath, _tempFiles, bgColor, overlayColor, ct), ct);
+                if (result.Success && result.OutputPath is not null)
+                    _tempFiles.RegisterCachedFile(mp4CacheKey, result.OutputPath);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+        }
 
         if (generation != _videoLoadGeneration)
             return;
@@ -4463,10 +4494,13 @@ public partial class MainWindow : Window
     private void StopVideo()
     {
         _videoLoadGeneration++;
+        _videoLoadCts?.Cancel();
+        _videoLoadCts?.Dispose();
+        _videoLoadCts = null;
         _videoIsPlaying = false;
         _videoPositionTimer.Stop();
         _currentVideo = null;
-        _videoPlayer.CloseAsync();
+        _videoPlayerBacking?.CloseAsync();
     }
 
     private void VideoPlayPauseButton_Click(object? sender, RoutedEventArgs e)

@@ -383,7 +383,7 @@ public sealed class VirtualFileSystem
     /// Inverse of <see cref="SwapModToArchiveCandidates"/>: given an archive-entry name, returns the
     /// mod-file names that would override it. Videos accept either container extension.
     /// </summary>
-    private static IEnumerable<string> SwapArchiveToModCandidates(string archiveFileName)
+    public static IEnumerable<string> SwapArchiveToModCandidates(string archiveFileName)
     {
         string ext = Path.GetExtension(archiveFileName);
         string[] modExts = ext.ToLowerInvariant() switch
@@ -591,6 +591,61 @@ public sealed class VirtualFileSystem
         return dir.Children
             .Where(c => (c.NodeType & FsNodeType.File) != 0)
             .OrderBy(c => c, FileComparer.Instance);
+    }
+
+    private const long DefaultInMemoryDecodeLimit = 32L * 1024 * 1024;
+
+    /// <summary>
+    /// Returns the lowercase extension of whichever file <see cref="OpenFile(FsNode, OpenVariant)"/>
+    /// will actually serve (the mod file's extension when a mod override is active, otherwise the node's
+    /// own extension).
+    /// </summary>
+    public string GetEffectiveExtension(FsNode file, OpenVariant variant = OpenVariant.Preferred)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+
+        bool servingMod = variant switch
+        {
+            OpenVariant.Mod => file.HasMod,
+            OpenVariant.Preferred => file.HasMod && LoadMods,
+            _ => false,
+        };
+
+        string source = servingMod && !string.IsNullOrEmpty(file.ModPath) ? file.ModPath! : file.Name;
+        return Path.GetExtension(source).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Opens <paramref name="file"/> and pre-buffers it into a <see cref="MemoryStream"/> when its size
+    /// is at or below <paramref name="inMemoryLimit"/>. Fully in-memory reads avoid per-byte
+    /// <see cref="ArchiveWindowStream"/> syscall overhead for decoders that walk bytes one at a time.
+    /// </summary>
+    public Stream OpenFileBuffered(
+        FsNode file,
+        OpenVariant variant = OpenVariant.Preferred,
+        long inMemoryLimit = DefaultInMemoryDecodeLimit)
+    {
+        Stream raw = OpenFile(file, variant);
+        if (raw is MemoryStream || !raw.CanSeek || raw.Length > inMemoryLimit)
+            return raw;
+
+        try
+        {
+            int size = checked((int)raw.Length);
+            var buffer = new byte[size];
+            int read = 0;
+            while (read < size)
+            {
+                int n = raw.Read(buffer, read, size - read);
+                if (n <= 0) break;
+                read += n;
+            }
+            return new MemoryStream(buffer, 0, read, writable: false, publiclyVisible: true);
+        }
+        finally
+        {
+            raw.Dispose();
+        }
     }
 
     /// <summary>

@@ -1,7 +1,9 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text.RegularExpressions;
+using Avalonia.Media.Imaging;
 
 namespace TLJExplorer.Services;
 
@@ -28,7 +30,8 @@ public static class FfmpegTranscoder
         string ffmpegPath,
         TempFileTracker tempFiles,
         string? removeBackgroundColor = null,
-        string overlayColor = "202020")
+        string overlayColor = "202020",
+        CancellationToken cancellationToken = default)
     {
         if (!File.Exists(ffmpegPath))
             return TranscodeResult.Failed($"ffmpeg not found at:\n{ffmpegPath}");
@@ -101,22 +104,33 @@ public static class FfmpegTranscoder
             // Ensure the child dies with the parent if the app crashes or is killed mid-transcode.
             ChildProcessTracker.AddProcess(process);
 
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+            using CancellationTokenRegistration ctr = cancellationToken.Register(() => TryKillProcess(process));
 
-            process.WaitForExit();
-            string stderr = stderrTask.Result;
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+            process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+            string stderr = stderrTask.GetAwaiter().GetResult();
 
             if (process.ExitCode != 0)
+            {
+                TempFileTracker.TryDeleteFile(outputPath);
                 return TranscodeResult.Failed($"ffmpeg exit code {process.ExitCode}.\n\n{TailLines(stderr, 20)}");
+            }
 
             if (!File.Exists(outputPath))
                 return TranscodeResult.Failed($"ffmpeg reported success but no output file was written.\n\n{TailLines(stderr, 20)}");
 
             return TranscodeResult.Ok(outputPath);
         }
+        catch (OperationCanceledException)
+        {
+            TempFileTracker.TryDeleteFile(outputPath);
+            throw;
+        }
         catch (Exception ex)
         {
+            TempFileTracker.TryDeleteFile(outputPath);
             return TranscodeResult.Failed($"Exception launching ffmpeg: {ex.GetType().Name}: {ex.Message}");
         }
     }
@@ -144,7 +158,8 @@ public static class FfmpegTranscoder
         string inputPath,
         string ffmpegPath,
         string outputDirectory,
-        double fallbackFps = 15.0)
+        double fallbackFps = 15.0,
+        CancellationToken cancellationToken = default)
     {
         if (!File.Exists(ffmpegPath))
             return FrameExtractResult.Failed($"ffmpeg not found at:\n{ffmpegPath}");
@@ -178,11 +193,13 @@ public static class FfmpegTranscoder
 
             ChildProcessTracker.AddProcess(process);
 
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync();
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync();
+            using CancellationTokenRegistration ctr = cancellationToken.Register(() => TryKillProcess(process));
 
-            process.WaitForExit();
-            string stderr = stderrTask.Result;
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+            process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+            string stderr = stderrTask.GetAwaiter().GetResult();
 
             if (process.ExitCode != 0)
                 return FrameExtractResult.Failed($"ffmpeg exit code {process.ExitCode}.\n\n{TailLines(stderr, 20)}");
@@ -196,9 +213,184 @@ public static class FfmpegTranscoder
             double fps = ParseFps(stderr) ?? fallbackFps;
             return FrameExtractResult.Ok(frames, fps);
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             return FrameExtractResult.Failed($"Exception launching ffmpeg: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>Result of streaming frame extraction directly into memory.</summary>
+    public readonly record struct FrameBitmapResult(
+        IReadOnlyList<Bitmap> Frames,
+        double Fps,
+        string? ErrorDetail)
+    {
+        public bool Success => ErrorDetail is null;
+        public static FrameBitmapResult Failed(string detail) => new([], 0, detail);
+        public static FrameBitmapResult Ok(IReadOnlyList<Bitmap> frames, double fps) => new(frames, fps, null);
+    }
+
+    /// <summary>
+    /// Streams every frame of <paramref name="inputPath"/> from ffmpeg via <c>image2pipe</c> PNG over
+    /// stdout directly into <see cref="Bitmap"/> instances, avoiding writing hundreds of intermediate PNG
+    /// files to disk.
+    /// </summary>
+    public static FrameBitmapResult ExtractFrameBitmaps(
+        string inputPath,
+        string ffmpegPath,
+        double fallbackFps = 15.0,
+        CancellationToken cancellationToken = default)
+    {
+        if (!File.Exists(ffmpegPath))
+            return FrameBitmapResult.Failed($"ffmpeg not found at:\n{ffmpegPath}");
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardError = true,
+            RedirectStandardOutput = true,
+        };
+        psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add("-i");
+        psi.ArgumentList.Add(inputPath);
+        psi.ArgumentList.Add("-vsync");
+        psi.ArgumentList.Add("0");
+        psi.ArgumentList.Add("-vf");
+        psi.ArgumentList.Add("colorkey=0x00FFFF:0.05:0.0");
+        psi.ArgumentList.Add("-pix_fmt");
+        psi.ArgumentList.Add("rgba");
+        psi.ArgumentList.Add("-f");
+        psi.ArgumentList.Add("image2pipe");
+        psi.ArgumentList.Add("-vcodec");
+        psi.ArgumentList.Add("png");
+        psi.ArgumentList.Add("-");
+
+        var frames = new List<Bitmap>();
+        try
+        {
+            using var process = Process.Start(psi);
+            if (process is null)
+                return FrameBitmapResult.Failed("Failed to start ffmpeg (Process.Start returned null).");
+
+            ChildProcessTracker.AddProcess(process);
+            using CancellationTokenRegistration ctr = cancellationToken.Register(() => TryKillProcess(process));
+
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(CancellationToken.None);
+
+            Stream stdout = process.StandardOutput.BaseStream;
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Bitmap? frame = ReadNextPngBitmap(stdout);
+                if (frame is null)
+                    break;
+                frames.Add(frame);
+            }
+
+            process.WaitForExitAsync(cancellationToken).GetAwaiter().GetResult();
+            string stderr = stderrTask.GetAwaiter().GetResult();
+
+            if (process.ExitCode != 0)
+            {
+                DisposeBitmaps(frames);
+                return FrameBitmapResult.Failed($"ffmpeg exit code {process.ExitCode}.\n\n{TailLines(stderr, 20)}");
+            }
+
+            if (frames.Count == 0)
+                return FrameBitmapResult.Failed($"ffmpeg reported success but no frames were emitted.\n\n{TailLines(stderr, 20)}");
+
+            double fps = ParseFps(stderr) ?? fallbackFps;
+            return FrameBitmapResult.Ok(frames, fps);
+        }
+        catch (OperationCanceledException)
+        {
+            DisposeBitmaps(frames);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            DisposeBitmaps(frames);
+            return FrameBitmapResult.Failed($"Exception launching ffmpeg: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void DisposeBitmaps(List<Bitmap> frames)
+    {
+        foreach (Bitmap bmp in frames)
+        {
+            try { bmp.Dispose(); }
+            catch { }
+        }
+        frames.Clear();
+    }
+
+    private static Bitmap? ReadNextPngBitmap(Stream stream)
+    {
+        Span<byte> sig = stackalloc byte[8];
+        if (!TryReadExact(stream, sig))
+            return null;
+
+        using var ms = new MemoryStream(16 * 1024);
+        ms.Write(sig);
+
+        Span<byte> chunkHeader = stackalloc byte[8];
+        byte[]? copyBuf = null;
+
+        while (true)
+        {
+            if (!TryReadExact(stream, chunkHeader))
+                return null;
+
+            ms.Write(chunkHeader);
+            int dataLen = BinaryPrimitives.ReadInt32BigEndian(chunkHeader[..4]);
+            bool isIend = chunkHeader[4] == (byte)'I' && chunkHeader[5] == (byte)'E' &&
+                          chunkHeader[6] == (byte)'N' && chunkHeader[7] == (byte)'D';
+
+            int remaining = dataLen + 4; // data + 4-byte CRC
+            if (copyBuf is null || copyBuf.Length < remaining)
+                copyBuf = new byte[Math.Max(remaining, 4096)];
+
+            if (!TryReadExact(stream, copyBuf.AsSpan(0, remaining)))
+                return null;
+
+            ms.Write(copyBuf, 0, remaining);
+
+            if (isIend)
+                break;
+        }
+
+        ms.Position = 0;
+        return new Bitmap(ms);
+    }
+
+    private static bool TryReadExact(Stream stream, Span<byte> buffer)
+    {
+        int total = 0;
+        while (total < buffer.Length)
+        {
+            int n = stream.Read(buffer[total..]);
+            if (n <= 0)
+                return false;
+            total += n;
+        }
+        return true;
+    }
+
+    private static void TryKillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+                process.Kill(entireProcessTree: true);
+        }
+        catch
+        {
         }
     }
 

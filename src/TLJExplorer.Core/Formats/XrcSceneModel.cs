@@ -152,16 +152,48 @@ public static class XrcSceneModel
     {
         ArgumentNullException.ThrowIfNull(stream);
 
+        List<RawRecord> roots = ReadRawRoots(stream);
+        HashSet<RawRecord> enabledOnEnter = CollectAllEnabledOnEnter(roots);
+        return BuildDiagnostics(roots, enabledOnEnter);
+    }
+
+    /// <summary>
+    /// Single-pass variant that parses the XRC record tree once and returns both the scene layers and
+    /// the diagnostic tables.
+    /// </summary>
+    public static (IReadOnlyList<XrcSceneLayer> Layers, SceneDiagnostics Diagnostics) ReadWithDiagnostics(Stream stream)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        List<RawRecord> roots = ReadRawRoots(stream);
+        HashSet<RawRecord> enabledOnEnter = CollectAllEnabledOnEnter(roots);
+
+        var layers = new List<XrcSceneLayer>();
+        foreach (RawRecord root in roots)
+            Visit(root, layers, enabledOnEnter);
+
+        return (layers, BuildDiagnostics(roots, enabledOnEnter));
+    }
+
+    private static List<RawRecord> ReadRawRoots(Stream stream)
+    {
         using var reader = new BinaryReader(stream, Encoding.Latin1, leaveOpen: true);
         var roots = new List<RawRecord>();
-
         while (reader.BaseStream.Position < reader.BaseStream.Length)
             roots.Add(ReadRecord(reader));
+        return roots;
+    }
 
+    private static HashSet<RawRecord> CollectAllEnabledOnEnter(List<RawRecord> roots)
+    {
         var enabledOnEnter = new HashSet<RawRecord>();
         foreach (RawRecord root in roots)
             CollectOnEnterEnabledItems(root, root, enabledOnEnter);
+        return enabledOnEnter;
+    }
 
+    private static SceneDiagnostics BuildDiagnostics(List<RawRecord> roots, HashSet<RawRecord> enabledOnEnter)
+    {
         var rows = new List<ItemDiagnostic>();
         foreach (RawRecord root in roots)
             DiagnoseVisit(root, enabledOnEnter, rows);
@@ -244,18 +276,9 @@ public static class XrcSceneModel
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        using var reader = new BinaryReader(stream, Encoding.Latin1, leaveOpen: true);
-        var roots = new List<RawRecord>();
+        List<RawRecord> roots = ReadRawRoots(stream);
+        HashSet<RawRecord> enabledOnEnter = CollectAllEnabledOnEnter(roots);
 
-        while (reader.BaseStream.Position < reader.BaseStream.Length)
-            roots.Add(ReadRecord(reader));
-
-        // Pass 1: simulate on-enter scripts to collect items enabled at scene entry.
-        var enabledOnEnter = new HashSet<RawRecord>();
-        foreach (RawRecord root in roots)
-            CollectOnEnterEnabledItems(root, root, enabledOnEnter);
-
-        // Pass 2: emit layers for every Item whose visibility is on (via XRC flag or script).
         var layers = new List<XrcSceneLayer>();
         foreach (RawRecord root in roots)
             Visit(root, layers, enabledOnEnter);

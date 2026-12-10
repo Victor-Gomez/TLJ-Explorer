@@ -1,10 +1,11 @@
+using System.Collections.Concurrent;
 using System.IO;
 using Avalonia.Threading;
 using TLJExplorer.Core.FileSystem;
 
 namespace TLJExplorer.Services;
 
-/// <summary>Fired when a mod file appears, changes, or disappears under one of the watched <c>xarc/</c> folders.</summary>
+/// <summary>Fired when a mod file appears, changes, or disappears under one of the watched mod folders.</summary>
 /// <param name="Node">The affected VFS node; <see cref="FsNode.ModPath"/> has been updated already.</param>
 /// <param name="Kind">What happened to the mod file.</param>
 public sealed record ModChangeNotification(FsNode Node, ModChangeKind Kind);
@@ -12,23 +13,22 @@ public sealed record ModChangeNotification(FsNode Node, ModChangeKind Kind);
 public enum ModChangeKind { Added, Updated, Removed }
 
 /// <summary>
-/// Watches every <c>xarc/</c> subfolder found under the loaded install and updates the corresponding
-/// <see cref="FsNode.ModPath"/> when mod files are added, changed, or removed at runtime. The idea is to
-/// let modders drop a file into place (or edit it in their tool of choice) and see the change reflect in
-/// TLJ Explorer without reloading the install.
+/// Watches the loaded install and optional external mods folder and updates the corresponding
+/// <see cref="FsNode.ModPath"/> when mod files are added, changed, or removed at runtime. Events are
+/// debounced per target node so multi-write saves from external tools coalesce into a single UI refresh.
 /// </summary>
-/// <remarks>
-/// One <see cref="FileSystemWatcher"/> per <c>xarc/</c> directory (there are typically only a few dozen).
-/// Change events are marshaled onto <see cref="Dispatcher"/> before the callback runs, so consumers can
-/// safely touch UI state.
-/// </remarks>
 public sealed class ModFolderWatcher : IDisposable
 {
+    private static readonly TimeSpan DebounceDelay = TimeSpan.FromMilliseconds(150);
+
     private readonly VirtualFileSystem _vfs;
     private readonly Dispatcher _dispatcher;
     private readonly Action<ModChangeNotification> _onChange;
     private readonly List<FileSystemWatcher> _watchers = [];
     private readonly Dictionary<string, FsNode> _byAbsolutePath = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FsNode?> _uniqueExternalByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<FsNode, (Timer Timer, string Path, ModChangeKind Kind)> _pending = new();
+    private bool _disposed;
 
     public ModFolderWatcher(VirtualFileSystem vfs, Dispatcher dispatcher, Action<ModChangeNotification> onChange)
     {
@@ -41,11 +41,21 @@ public sealed class ModFolderWatcher : IDisposable
     }
 
     /// <summary>
-    /// Walks the VFS once and records every archived file's expected mod path so change notifications
-    /// can look up the target <see cref="FsNode"/> in O(1). We also record the parent xarc/ directory so
-    /// nodes that don't yet have a mod file get one attached the moment a matching file appears.
+    /// Walks the VFS once and records every archived file's expected mod paths (exact name + all
+    /// <see cref="VirtualFileSystem.SwapArchiveToModCandidates"/> swaps) for both in-install <c>xarc/</c>
+    /// and <see cref="VirtualFileSystem.ExternalModsDir"/>.
     /// </summary>
     private void IndexExistingMods(FsNode node)
+    {
+        string installRoot = Path.GetFullPath(_vfs.BaseDir).TrimEnd('\\', '/');
+        string? externalRoot = string.IsNullOrEmpty(_vfs.ExternalModsDir)
+            ? null
+            : Path.GetFullPath(_vfs.ExternalModsDir).TrimEnd('\\', '/');
+
+        IndexNodeRecursive(node, installRoot, externalRoot);
+    }
+
+    private void IndexNodeRecursive(FsNode node, string installRoot, string? externalRoot)
     {
         foreach (FsNode child in node.Children)
         {
@@ -56,79 +66,165 @@ public sealed class ModFolderWatcher : IDisposable
                 if (!string.IsNullOrEmpty(archiveDir))
                 {
                     string modDir = Path.Combine(archiveDir, "xarc");
+                    RegisterCandidates(modDir, child);
 
-                    // Same-name override.
-                    _byAbsolutePath.TryAdd(Path.Combine(modDir, child.Name), child);
-
-                    // Stark's PNG-for-XMG rule: file at <modDir>/<stem>.png overrides <stem>.xmg.
-                    if (child.Name.EndsWith(".xmg", StringComparison.OrdinalIgnoreCase))
+                    if (externalRoot is not null)
                     {
-                        string swappedName = Path.ChangeExtension(child.Name, ".png");
-                        _byAbsolutePath.TryAdd(Path.Combine(modDir, swappedName), child);
+                        string? rel = TryGetRelativePath(installRoot, archiveDir);
+                        if (rel is not null)
+                        {
+                            string extModDir = Path.Combine(externalRoot, rel, "xarc");
+                            RegisterCandidates(extModDir, child);
+                        }
+
+                        RegisterUniqueExternalName(child.Name, child);
+                        foreach (string swapped in VirtualFileSystem.SwapArchiveToModCandidates(child.Name))
+                            RegisterUniqueExternalName(swapped, child);
                     }
                 }
             }
 
             if ((child.NodeType & FsNodeType.Directory) != 0)
-                IndexExistingMods(child);
+                IndexNodeRecursive(child, installRoot, externalRoot);
         }
+    }
+
+    private void RegisterCandidates(string modDir, FsNode target)
+    {
+        _byAbsolutePath.TryAdd(Path.Combine(modDir, target.Name), target);
+        foreach (string swapped in VirtualFileSystem.SwapArchiveToModCandidates(target.Name))
+            _byAbsolutePath.TryAdd(Path.Combine(modDir, swapped), target);
+    }
+
+    private void RegisterUniqueExternalName(string fileName, FsNode target)
+    {
+        if (!_uniqueExternalByName.TryGetValue(fileName, out FsNode? existing))
+            _uniqueExternalByName[fileName] = target;
+        else if (!ReferenceEquals(existing, target))
+            _uniqueExternalByName[fileName] = null; // Ambiguous across archives.
+    }
+
+    private static string? TryGetRelativePath(string root, string subPath)
+    {
+        string full = Path.GetFullPath(subPath).TrimEnd('\\', '/');
+        if (full.Equals(root, StringComparison.OrdinalIgnoreCase))
+            return string.Empty;
+
+        string withSep = root + Path.DirectorySeparatorChar;
+        return full.StartsWith(withSep, StringComparison.OrdinalIgnoreCase)
+            ? full[withSep.Length..]
+            : null;
     }
 
     private void AttachWatchers()
     {
-        // Distinct xarc/ directories: each may contain multiple mod files for the archive next to it.
-        var xarcDirs = _byAbsolutePath.Keys
-            .Select(p => Path.GetDirectoryName(p))
-            .Where(d => !string.IsNullOrEmpty(d))
-            .Distinct(StringComparer.OrdinalIgnoreCase);
+        TryWatchTree(_vfs.BaseDir);
 
-        foreach (string? dir in xarcDirs)
+        if (!string.IsNullOrEmpty(_vfs.ExternalModsDir) && Directory.Exists(_vfs.ExternalModsDir))
+            TryWatchTree(_vfs.ExternalModsDir);
+    }
+
+    private void TryWatchTree(string rootDir)
+    {
+        if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir))
+            return;
+
+        try
         {
-            if (dir is null || !Directory.Exists(dir))
-                continue;
-            try
+            var w = new FileSystemWatcher(rootDir)
             {
-                var w = new FileSystemWatcher(dir)
-                {
-                    IncludeSubdirectories = false,
-                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-                    EnableRaisingEvents = true,
-                };
-                w.Created += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Added);
-                w.Changed += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Updated);
-                w.Deleted += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Removed);
-                w.Renamed += (_, e) =>
-                {
-                    OnFsEvent(e.OldFullPath, ModChangeKind.Removed);
-                    OnFsEvent(e.FullPath, ModChangeKind.Added);
-                };
-                _watchers.Add(w);
-            }
-            catch
+                IncludeSubdirectories = true,
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                EnableRaisingEvents = true,
+            };
+            w.Created += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Added);
+            w.Changed += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Updated);
+            w.Deleted += (_, e) => OnFsEvent(e.FullPath, ModChangeKind.Removed);
+            w.Renamed += (_, e) =>
             {
-                // Some directories (network shares, permission-limited paths) can't be watched. Silently
-                // skip them — losing live-reload for a subset of archives is not fatal.
+                OnFsEvent(e.OldFullPath, ModChangeKind.Removed);
+                OnFsEvent(e.FullPath, ModChangeKind.Added);
+            };
+            _watchers.Add(w);
+        }
+        catch
+        {
+            // Some directories (network shares, permission-limited paths) can't be watched.
+        }
+    }
+
+    private FsNode? ResolveNode(string fullPath)
+    {
+        if (_byAbsolutePath.TryGetValue(fullPath, out FsNode? exact))
+            return exact;
+
+        if (!string.IsNullOrEmpty(_vfs.ExternalModsDir))
+        {
+            string extRoot = Path.GetFullPath(_vfs.ExternalModsDir).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+            if (Path.GetFullPath(fullPath).StartsWith(extRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                string fileName = Path.GetFileName(fullPath);
+                if (_uniqueExternalByName.TryGetValue(fileName, out FsNode? unique))
+                    return unique;
             }
         }
+
+        return null;
     }
 
     private void OnFsEvent(string path, ModChangeKind kind)
     {
-        if (!_byAbsolutePath.TryGetValue(path, out FsNode? node))
+        if (_disposed)
             return;
 
-        // FileSystemWatcher fires many "Changed" events during a single file save (Windows often reports
-        // 2-3 in a row as editors rewrite the file). Update the FsNode either way — the value is
-        // idempotent — but marshal to the UI thread once per event.
+        FsNode? node = ResolveNode(path);
+        if (node is null)
+            return;
+
+        _pending.AddOrUpdate(
+            node,
+            n =>
+            {
+                var timer = new Timer(_ => FlushDebounced(n), null, DebounceDelay, Timeout.InfiniteTimeSpan);
+                return (timer, path, kind);
+            },
+            (_, existing) =>
+            {
+                try { existing.Timer.Change(DebounceDelay, Timeout.InfiniteTimeSpan); }
+                catch (ObjectDisposedException) { }
+                return (existing.Timer, path, kind);
+            });
+    }
+
+    private void FlushDebounced(FsNode node)
+    {
+        if (_disposed || !_pending.TryRemove(node, out var entry))
+            return;
+
+        try { entry.Timer.Dispose(); }
+        catch { }
+
         _dispatcher.Post(() =>
         {
-            node.ModPath = kind == ModChangeKind.Removed ? null : path;
-            _onChange(new ModChangeNotification(node, kind));
+            if (_disposed)
+                return;
+
+            node.ModPath = entry.Kind == ModChangeKind.Removed ? null : entry.Path;
+            _onChange(new ModChangeNotification(node, entry.Kind));
         });
     }
 
     public void Dispose()
     {
+        _disposed = true;
+
+        foreach (var entry in _pending.Values)
+        {
+            try { entry.Timer.Dispose(); }
+            catch { }
+        }
+        _pending.Clear();
+
         foreach (FileSystemWatcher w in _watchers)
         {
             try { w.EnableRaisingEvents = false; w.Dispose(); }
